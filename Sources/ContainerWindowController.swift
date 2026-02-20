@@ -487,11 +487,9 @@ final class ContainerWindowController: NSObject, NSWindowDelegate, NSTableViewDa
         stack.addArrangedSubview(makeSFSymbolButton(symbolName: "grid.circle", tooltip: "Copy ID", tag: t, action: #selector(copyIdClicked(_:))))
         stack.addArrangedSubview(makeSFSymbolButton(symbolName: "doc.plaintext", tooltip: "Inspect", tag: t, action: #selector(inspectClicked(_:))))
 
+        stack.addArrangedSubview(makeSFSymbolButton(symbolName: "text.justifyleft", tooltip: "Logs", tag: t, action: #selector(logsClicked(_:))))
         if container.status == .running {
-            stack.addArrangedSubview(makeSFSymbolButton(symbolName: "text.justifyleft", tooltip: "Logs", tag: t, action: #selector(logsClicked(_:))))
             stack.addArrangedSubview(makeSFSymbolButton(symbolName: "macwindow", tooltip: "Shell", tag: t, action: #selector(shellClicked(_:))))
-        } else if container.status == .paused {
-            stack.addArrangedSubview(makeSFSymbolButton(symbolName: "text.justifyleft", tooltip: "Logs", tag: t, action: #selector(logsClicked(_:))))
         }
 
         return stack
@@ -710,7 +708,8 @@ final class ContainerWindowController: NSObject, NSWindowDelegate, NSTableViewDa
             clipView.postsBoundsChangedNotifications = true
         }
 
-        logProcess = dockerManager?.streamLogs(for: container.id) { [weak self] text in
+        let follow = container.status == .running || container.status == .paused
+        logProcess = dockerManager?.streamLogs(for: container.id, follow: follow) { [weak self] text in
             guard let self else { return }
             let wasObserving = self.logScrollObserver != nil
             if wasObserving { self.removeScrollObserver() }

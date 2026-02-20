@@ -434,12 +434,13 @@ final class DockerManager: ObservableObject {
         }
     }
 
-    func streamLogs(for id: String, handler: @escaping (String) -> Void) -> Process {
+    func streamLogs(for id: String, follow: Bool = true, handler: @escaping (String) -> Void) -> Process {
         let process = Process()
         let pipe = Pipe()
 
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
-        process.arguments = ["-c", "\(Self.dockerBinary) logs -f --tail 200 \(id)"]
+        let followFlag = follow ? "-f " : ""
+        process.arguments = ["-c", "\(Self.dockerBinary) logs \(followFlag)--tail 200 \(id)"]
         process.standardOutput = pipe
         process.standardError = pipe
 
