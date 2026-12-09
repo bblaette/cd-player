@@ -20,10 +20,12 @@ cp "$BUILD_DIR/$EXEC_NAME" "$APP_BUNDLE/Contents/MacOS/"
 # Copy Info.plist
 cp "Sources/Info.plist" "$APP_BUNDLE/Contents/"
 
-# Copy icon if it exists
-if [ -f "Sources/AppIcon.icns" ]; then
-    cp "Sources/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/"
+# Copy icon (required — Info.plist references AppIcon)
+if [ ! -f "Sources/AppIcon.icns" ]; then
+    echo "Error: Sources/AppIcon.icns not found (regenerate with ./create-icon.sh)" >&2
+    exit 1
 fi
+cp "Sources/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/"
 
 echo "App bundle created at $APP_BUNDLE"
 echo ""

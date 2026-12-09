@@ -30,14 +30,8 @@ jobs:
           sed -i '' "s/<string>1.0.0<\/string>/<string>${VERSION_NUMBER}<\/string>/g" Sources/Info.plist
 
       - name: Build app
-        run: |
-          swift build -c release
-
-          mkdir -p "CD Player.app/Contents/MacOS"
-          mkdir -p "CD Player.app/Contents/Resources"
-
-          cp .build/release/CDPlayer "CD Player.app/Contents/MacOS/"
-          cp Sources/Info.plist "CD Player.app/Contents/"
+        # Same script as local builds (includes the app icon)
+        run: ./build-app.sh
 
       - name: Create DMG
         env:
