@@ -2,6 +2,11 @@ import Foundation
 
 /// Shared shell command utility used by both ColimaManager and DockerManager
 func runShellCommand(_ command: String, extraEnv: [String: String]? = nil) -> String {
+    runShellCommandWithStatus(command, extraEnv: extraEnv).output
+}
+
+/// Like `runShellCommand`, but also returns the exit status (-1 if the process couldn't start).
+func runShellCommandWithStatus(_ command: String, extraEnv: [String: String]? = nil) -> (output: String, status: Int32) {
     let process = Process()
     let pipe = Pipe()
 
@@ -21,9 +26,9 @@ func runShellCommand(_ command: String, extraEnv: [String: String]? = nil) -> St
         try process.run()
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
-        return String(data: data, encoding: .utf8) ?? ""
+        return (String(data: data, encoding: .utf8) ?? "", process.terminationStatus)
     } catch {
-        return ""
+        return ("", -1)
     }
 }
 
@@ -141,8 +146,8 @@ final class ColimaManager: ObservableObject {
     @Published private(set) var isLoading = true
     @Published private(set) var configuredUser: String?
 
-    private var statusCheckTimer: Timer?
-    private var fastPollTimer: Timer?
+    /// 5 s normally, 1 s while a start/stop is in progress
+    private var poller: Poller!
     private let currentUser = ProcessInfo.processInfo.userName
 
     /// Tracks profiles in transition: profile name -> (transitioning status, expected final status, start time)
@@ -172,7 +177,10 @@ final class ColimaManager: ObservableObject {
 
     init() {
         configuredUser = ColimaConfig.getColimaUser()
-        startStatusChecking()
+        poller = Poller(baseInterval: 5.0, fastInterval: 1.0) { [weak self] in
+            await self?.performRefresh()
+        }
+        poller.start()
     }
 
     /// Set the colima user. Returns error message if validation fails.
@@ -188,55 +196,41 @@ final class ColimaManager: ObservableObject {
         return nil
     }
 
-    deinit {
-        statusCheckTimer?.invalidate()
-    }
-
-    func startStatusChecking() {
-        refreshStatus()
-        statusCheckTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.refreshStatus()
-            }
-        }
-    }
-
+    /// Request an immediate refresh (coalesced with any poll already running).
     func refreshStatus() {
-        Task {
-            var profiles = await getColimaProfiles()
-            let now = Date()
+        poller.pollNow()
+    }
 
-            // Apply transitioning states where the expected final state hasn't been reached yet
-            for i in profiles.indices {
-                let profile = profiles[i]
-                if let transition = transitioningProfiles[profile.name] {
-                    let elapsed = now.timeIntervalSince(transition.startTime)
-                    let minTimePassed = elapsed >= minTransitionSeconds
+    private func performRefresh() async {
+        var profiles = await getColimaProfiles()
+        let now = Date()
 
-                    if profile.status == transition.expected && minTimePassed {
-                        // Reached expected state and minimum time passed - clear transition
-                        transitioningProfiles.removeValue(forKey: profile.name)
-                        // Check if we should stop fast polling
-                        if transitioningProfiles.isEmpty {
-                            stopFastPolling()
-                        }
-                    } else {
-                        // Still transitioning - show transitioning status but preserve resource info
-                        profiles[i] = ColimaInstance(
-                            id: profile.id,
-                            name: profile.name,
-                            status: transition.current,
-                            cpu: profile.cpu,
-                            memory: profile.memory,
-                            disk: profile.disk
-                        )
-                    }
+        // Apply transitioning states where the expected final state hasn't been reached yet
+        for i in profiles.indices {
+            let profile = profiles[i]
+            if let transition = transitioningProfiles[profile.name] {
+                let elapsed = now.timeIntervalSince(transition.startTime)
+                let minTimePassed = elapsed >= minTransitionSeconds
+
+                if profile.status == transition.expected && minTimePassed {
+                    // Reached expected state and minimum time passed - clear transition
+                    transitioningProfiles.removeValue(forKey: profile.name)
+                } else {
+                    // Still transitioning - show transitioning status but preserve resource info
+                    profiles[i] = ColimaInstance(
+                        id: profile.id,
+                        name: profile.name,
+                        status: transition.current,
+                        cpu: profile.cpu,
+                        memory: profile.memory,
+                        disk: profile.disk
+                    )
                 }
             }
-
-            instances = profiles
-            isLoading = false
         }
+
+        if instances != profiles { instances = profiles }
+        if isLoading { isLoading = false }
     }
 
     /// Get profiles by scanning the configured user's colima directory
@@ -362,7 +356,8 @@ final class ColimaManager: ObservableObject {
         transitioningProfiles[profile] = (current: .starting, expected: .running, startTime: Date())
         // Immediately update UI
         updateInstanceStatus(profile: profile, status: .starting)
-        startFastPolling()
+        // VM boot (plus a sudo password prompt in Terminal) can take a while
+        expectTransitionDone(profile, within: 180)
 
         if needsSudo {
             openTerminalWithColimaStart(profile: profile)
@@ -376,7 +371,7 @@ final class ColimaManager: ObservableObject {
         transitioningProfiles[profile] = (current: .stopping, expected: .stopped, startTime: Date())
         // Immediately update UI
         updateInstanceStatus(profile: profile, status: .stopping)
-        startFastPolling()
+        expectTransitionDone(profile, within: 60)
 
         if needsSudo {
             openTerminalWithColimaCommand("stop -p \(profile)")
@@ -402,23 +397,11 @@ final class ColimaManager: ObservableObject {
         }
     }
 
-    /// Start fast polling (every 1 second) to catch state changes
-    private func startFastPolling() {
-        // Cancel any existing fast poll timer
-        fastPollTimer?.invalidate()
-
-        // Poll every 1 second
-        fastPollTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.refreshStatus()
-            }
+    /// Poll fast until the profile's transition has settled.
+    private func expectTransitionDone(_ profile: String, within seconds: TimeInterval) {
+        poller.expect(within: seconds) { [weak self] in
+            self?.transitioningProfiles[profile] == nil
         }
-    }
-
-    /// Stop fast polling and return to normal interval
-    private func stopFastPolling() {
-        fastPollTimer?.invalidate()
-        fastPollTimer = nil
     }
 
     /// Run colima command directly (when current user is the colima owner)

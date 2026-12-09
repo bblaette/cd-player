@@ -14,11 +14,22 @@ struct CDPlayerApp: App {
 }
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
     private var colimaManager: ColimaManager!
     private var dockerManager: DockerManager!
     private var cancellables = Set<AnyCancellable>()
+
+    /// One persistent menu whose items are rebuilt in place, so an open menu updates live.
+    private let statusMenu = NSMenu()
+    /// Fingerprint of the last built menu, to skip rebuilds that change nothing
+    /// (a rebuild closes any open submenu).
+    private var lastMenuSignature = ""
+
+    /// When we started waiting for docker to come up after Colima became active
+    private var dockerWaitStart: Date?
+    /// After this long, "Waiting for Docker…" turns into "Docker Not Responding"
+    private let dockerWaitTimeout: TimeInterval = 120
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         colimaManager = ColimaManager()
@@ -27,45 +38,104 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         setupStatusItem()
         setupMenu()
 
+        // DispatchQueue.main (unlike RunLoop.main) is also serviced while a menu is open.
+        // @Published fires in willSet, so we hop async to read the new values.
         colimaManager.$instances
-            .receive(on: RunLoop.main)
+            .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 self?.updateStatusIcon()
-                self?.setupMenu()
+                self?.stateChanged()
             }
             .store(in: &cancellables)
 
-        colimaManager.$configuredUser
-            .receive(on: RunLoop.main)
-            .sink { [weak self] _ in
-                self?.setupMenu()
-            }
-            .store(in: &cancellables)
+        Publishers.MergeMany(
+            colimaManager.$configuredUser.map { _ in () }.eraseToAnyPublisher(),
+            dockerManager.$containers.map { _ in () }.eraseToAnyPublisher(),
+            dockerManager.$pinnedContainerIds.map { _ in () }.eraseToAnyPublisher(),
+            dockerManager.$unavailableReason.map { _ in () }.eraseToAnyPublisher(),
+            dockerManager.$isAvailable.map { _ in () }.eraseToAnyPublisher(),
+            dockerManager.$hasCompletedFirstPoll.map { _ in () }.eraseToAnyPublisher(),
+            dockerManager.$pendingActions.map { _ in () }.eraseToAnyPublisher(),
+            dockerManager.$actionErrors.map { _ in () }.eraseToAnyPublisher(),
+            dockerManager.$startupStage.map { _ in () }.eraseToAnyPublisher(),
+            dockerManager.$containerStartup.map { _ in () }.eraseToAnyPublisher(),
+            ProgressClock.shared.$frame.map { _ in () }.eraseToAnyPublisher()
+        )
+        .receive(on: DispatchQueue.main)
+        .sink { [weak self] in self?.stateChanged() }
+        .store(in: &cancellables)
+    }
 
-        dockerManager.$containers
-            .receive(on: RunLoop.main)
-            .sink { [weak self] _ in
-                self?.setupMenu()
-            }
-            .store(in: &cancellables)
+    // MARK: - Docker wait state
 
-        dockerManager.$pinnedContainerIds
-            .receive(on: RunLoop.main)
-            .sink { [weak self] _ in
-                self?.setupMenu()
-            }
-            .store(in: &cancellables)
+    private var dockerIsUp: Bool {
+        dockerManager.isAvailable || !dockerManager.containers.isEmpty
+    }
 
-        dockerManager.$unavailableReason
-            .receive(on: RunLoop.main)
-            .sink { [weak self] _ in
-                self?.setupMenu()
-            }
-            .store(in: &cancellables)
+    /// Colima is up or coming up, so docker should appear at some point
+    private var colimaIsActive: Bool {
+        colimaManager.instances.contains { $0.status.isRunning || $0.status.isStarting }
+    }
+
+    private func stateChanged() {
+        updateDockerWaitState()
+        // Animate only while a container action, a Colima start/stop, or the wait for
+        // docker is in progress. Each frame rebuilds the menu (in place), which also
+        // updates the elapsed seconds of "Waiting for Docker…".
+        let busy = !dockerManager.pendingActions.isEmpty
+            || colimaManager.instances.contains { $0.status.isTransitioning }
+            || isWaitingForDockerWithinTimeout
+            || dockerManager.containerStartup != nil
+        ProgressClock.shared.setActive(busy)
+        setupMenu()
+    }
+
+    private func updateDockerWaitState() {
+        let waiting = dockerManager.hasCompletedFirstPoll
+            && colimaIsActive
+            && !dockerIsUp
+            && dockerManager.unavailableReason != .permissionDenied
+        if waiting && dockerWaitStart == nil {
+            dockerWaitStart = Date()
+            // Also covers Colima started outside the app: poll fast until docker answers
+            dockerManager.expectAvailable(within: dockerWaitTimeout)
+        } else if !waiting && dockerWaitStart != nil {
+            dockerWaitStart = nil
+        }
+    }
+
+    private var isWaitingForDockerWithinTimeout: Bool {
+        guard let start = dockerWaitStart else { return false }
+        return Date().timeIntervalSince(start) < dockerWaitTimeout
+    }
+
+    private func waitingTitle(_ elapsed: Int) -> String {
+        let phase: String
+        switch dockerManager.startupStage {
+        case .engine: phase = "Starting Docker engine…"
+        case .vm: phase = "Booting VM…"
+        case .colima: phase = "Starting Colima…"
+        case nil:
+            let starting = colimaManager.instances.contains { $0.status.isStarting }
+            phase = starting ? "Starting Colima…" : "Waiting for Docker…"
+        }
+        return "\(ProgressClock.shared.symbol) \(phase) (\(elapsed)s)"
+    }
+
+    // MARK: - NSMenuDelegate
+
+    func menuWillOpen(_ menu: NSMenu) {
+        guard menu === statusMenu else { return }
+        // Fresh data the moment the user looks
+        colimaManager.refreshStatus()
+        dockerManager.refresh()
     }
 
     private func setupStatusItem() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        statusMenu.autoenablesItems = false
+        statusMenu.delegate = self
+        statusItem.menu = statusMenu
         updateStatusIcon()
     }
 
@@ -119,7 +189,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let instance = colimaManager.instances[0]
 
             // Header with instance name and status icon
-            let statusIcon = instance.status.isTransitioning ? "◐" : (instance.status.isRunning ? "●" : "○")
+            let statusIcon = instance.status.isTransitioning ? ProgressClock.shared.symbol : (instance.status.isRunning ? "●" : "○")
             let headerItem = NSMenuItem(title: "\(statusIcon) Colima (\(instance.name))", action: nil, keyEquivalent: "")
             headerItem.isEnabled = false
             menu.addItem(headerItem)
@@ -178,13 +248,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
                 let statusIcon: String
                 if instance.status.isTransitioning {
-                    statusIcon = "◐"
+                    statusIcon = ProgressClock.shared.symbol
                 } else if instance.status.isRunning {
                     statusIcon = "●"
                 } else {
                     statusIcon = "○"
                 }
                 let instanceItem = NSMenuItem(title: "\(statusIcon) Colima (\(instance.name))", action: nil, keyEquivalent: "")
+                instanceItem.identifier = NSUserInterfaceItemIdentifier("colima:\(instance.name)")
                 instanceItem.submenu = instanceMenu
                 menu.addItem(instanceItem)
             }
@@ -196,23 +267,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // dockerHeader.isEnabled = false
         // menu.addItem(dockerHeader)
 
-        if !dockerManager.isAvailable && dockerManager.containers.isEmpty {
+        if !dockerManager.hasCompletedFirstPoll {
+            let item = NSMenuItem(title: "Checking Docker…", action: nil, keyEquivalent: "")
+            item.isEnabled = false
+            menu.addItem(item)
+        } else if !dockerIsUp {
             let reason = dockerManager.unavailableReason
-            switch reason {
-            case .permissionDenied:
+            if reason == .permissionDenied {
                 let item = NSMenuItem(title: "Docker: Permission Denied...", action: #selector(runDockerDiagnostics), keyEquivalent: "")
                 item.target = self
                 menu.addItem(item)
-            case .daemonNotRunning, .socketNotFound:
+            } else if let waitStart = dockerWaitStart {
+                let elapsed = Int(Date().timeIntervalSince(waitStart))
+                if Double(elapsed) < dockerWaitTimeout {
+                    let item = NSMenuItem(title: waitingTitle(elapsed), action: nil, keyEquivalent: "")
+                    item.isEnabled = false
+                    menu.addItem(item)
+                } else {
+                    // Remote user: diagnostics can explain socket issues. Local: just retry.
+                    let action = colimaManager.needsSudo ? #selector(runDockerDiagnostics) : #selector(retryDocker)
+                    let item = NSMenuItem(title: "Docker Not Responding — \(colimaManager.needsSudo ? "Diagnose" : "Retry")…", action: action, keyEquivalent: "")
+                    item.target = self
+                    menu.addItem(item)
+                }
+            } else if reason == .daemonNotRunning || reason == .socketNotFound || !colimaIsActive {
                 let item = NSMenuItem(title: "Docker Unavailable (Colima Not Running)", action: nil, keyEquivalent: "")
                 item.isEnabled = false
                 menu.addItem(item)
-            case .unknown, .none:
+            } else {
                 let unavailable = NSMenuItem(title: "Docker Unavailable", action: nil, keyEquivalent: "")
                 unavailable.isEnabled = false
                 menu.addItem(unavailable)
             }
         } else {
+            // Containers coming back up after Colima start
+            if let progress = dockerManager.containerStartup {
+                let item = NSMenuItem(
+                    title: "\(ProgressClock.shared.symbol) Starting containers… \(progress.running)/\(progress.total)",
+                    action: nil, keyEquivalent: "")
+                item.isEnabled = false
+                menu.addItem(item)
+            }
+
             let pinned = dockerManager.pinnedContainers
             if pinned.isEmpty {
                 let noPinned = NSMenuItem(title: "No Pinned Containers", action: nil, keyEquivalent: "")
@@ -231,6 +327,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     let statusItem = NSMenuItem(title: container.statusText, action: nil, keyEquivalent: "")
                     statusItem.isEnabled = false
                     submenu.addItem(statusItem)
+
+                    // Last action failed: short note, full docker output as tooltip
+                    if let error = dockerManager.actionErrors[container.id] {
+                        let errorItem = NSMenuItem(title: "⚠︎ \(error.message)", action: nil, keyEquivalent: "")
+                        errorItem.isEnabled = false
+                        errorItem.toolTip = error.detail.isEmpty ? nil : error.detail
+                        submenu.addItem(errorItem)
+                    }
 
                     let parsedPorts = DockerContainer.parsePorts(container.ports)
                     if !parsedPorts.isEmpty {
@@ -253,38 +357,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
                     submenu.addItem(NSMenuItem.separator())
 
-                    // Actions based on state
-                    switch container.status {
-                    case .running:
-                        let stop = NSMenuItem(title: "Stop", action: #selector(dockerStopContainer(_:)), keyEquivalent: "")
-                        stop.target = self
-                        stop.representedObject = container.id
-                        if let img = NSImage(systemSymbolName: "stop.fill", accessibilityDescription: "Stop") { stop.image = img }
-                        submenu.addItem(stop)
-
-                        let pause = NSMenuItem(title: "Pause", action: #selector(dockerPauseContainer(_:)), keyEquivalent: "")
-                        pause.target = self
-                        pause.representedObject = container.id
-                        if let img = NSImage(systemSymbolName: "pause.fill", accessibilityDescription: "Pause") { pause.image = img }
-                        submenu.addItem(pause)
-                    case .paused:
-                        let unpause = NSMenuItem(title: "Unpause", action: #selector(dockerUnpauseContainer(_:)), keyEquivalent: "")
-                        unpause.target = self
-                        unpause.representedObject = container.id
-                        if let img = NSImage(systemSymbolName: "play.fill", accessibilityDescription: "Unpause") { unpause.image = img }
-                        submenu.addItem(unpause)
-
-                        let stop = NSMenuItem(title: "Stop", action: #selector(dockerStopContainer(_:)), keyEquivalent: "")
-                        stop.target = self
-                        stop.representedObject = container.id
-                        if let img = NSImage(systemSymbolName: "stop.fill", accessibilityDescription: "Stop") { stop.image = img }
-                        submenu.addItem(stop)
-                    case .exited, .created, .other:
-                        let start = NSMenuItem(title: "Start", action: #selector(dockerStartContainer(_:)), keyEquivalent: "")
-                        start.target = self
-                        start.representedObject = container.id
-                        if let img = NSImage(systemSymbolName: "play.fill", accessibilityDescription: "Start") { start.image = img }
-                        submenu.addItem(start)
+                    // Actions based on state (or a placeholder while an action is in progress)
+                    let pending = dockerManager.pendingActions[container.id]
+                    if let pending {
+                        let item = NSMenuItem(title: pending.label, action: nil, keyEquivalent: "")
+                        item.isEnabled = false
+                        submenu.addItem(item)
+                    } else {
+                        switch container.status {
+                        case .running:
+                            let stop = NSMenuItem(title: "Stop", action: #selector(dockerStopContainer(_:)), keyEquivalent: "")
+                            stop.target = self
+                            stop.representedObject = container.id
+                            if let img = NSImage(systemSymbolName: "stop.fill", accessibilityDescription: "Stop") { stop.image = img }
+                            submenu.addItem(stop)
+    
+                            let pause = NSMenuItem(title: "Pause", action: #selector(dockerPauseContainer(_:)), keyEquivalent: "")
+                            pause.target = self
+                            pause.representedObject = container.id
+                            if let img = NSImage(systemSymbolName: "pause.fill", accessibilityDescription: "Pause") { pause.image = img }
+                            submenu.addItem(pause)
+                        case .paused:
+                            let unpause = NSMenuItem(title: "Unpause", action: #selector(dockerUnpauseContainer(_:)), keyEquivalent: "")
+                            unpause.target = self
+                            unpause.representedObject = container.id
+                            if let img = NSImage(systemSymbolName: "play.fill", accessibilityDescription: "Unpause") { unpause.image = img }
+                            submenu.addItem(unpause)
+    
+                            let stop = NSMenuItem(title: "Stop", action: #selector(dockerStopContainer(_:)), keyEquivalent: "")
+                            stop.target = self
+                            stop.representedObject = container.id
+                            if let img = NSImage(systemSymbolName: "stop.fill", accessibilityDescription: "Stop") { stop.image = img }
+                            submenu.addItem(stop)
+                        case .exited, .created, .other:
+                            let start = NSMenuItem(title: "Start", action: #selector(dockerStartContainer(_:)), keyEquivalent: "")
+                            start.target = self
+                            start.representedObject = container.id
+                            if let img = NSImage(systemSymbolName: "play.fill", accessibilityDescription: "Start") { start.image = img }
+                            submenu.addItem(start)
+                        }
                     }
 
                     submenu.addItem(NSMenuItem.separator())
@@ -303,8 +414,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     if let img = NSImage(systemSymbolName: "pin", accessibilityDescription: "Unpin") { unpin.image = img }
                     submenu.addItem(unpin)
 
-                    let label = "\(container.status.icon) \(container.displayLabel)"
+                    let icon = pending != nil ? ProgressClock.shared.symbol : container.status.icon
+                    let label = "\(icon) \(container.displayLabel)"
                     let containerItem = NSMenuItem(title: label, action: nil, keyEquivalent: "")
+                    containerItem.identifier = NSUserInterfaceItemIdentifier("container:\(container.name)")
                     containerItem.submenu = submenu
                     menu.addItem(containerItem)
                 }
@@ -343,7 +456,62 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         quitItem.target = self
         menu.addItem(quitItem)
 
-        self.statusItem.menu = menu
+        applyMenu(menu)
+    }
+
+    /// Move freshly built items into the persistent status menu, but only if something changed.
+    private func applyMenu(_ built: NSMenu) {
+        let signature = Self.signature(of: built)
+        guard signature != lastMenuSignature else { return }
+        lastMenuSignature = signature
+        Self.sync(statusMenu, from: built)
+    }
+
+    /// Bring `target` (possibly open on screen) in line with `built`.
+    /// If the layout matches, existing items are updated in place, so open submenus
+    /// stay open and update live. Otherwise this menu's items are replaced — at the top
+    /// level that closes an open submenu; inside a submenu the submenu itself stays open.
+    private static func sync(_ target: NSMenu, from built: NSMenu) {
+        guard layoutMatches(target, built) else {
+            let items = built.items
+            built.removeAllItems()
+            target.removeAllItems()
+            for item in items { target.addItem(item) }
+            return
+        }
+        for (t, b) in zip(target.items, built.items) {
+            if t.title != b.title { t.title = b.title }
+            if t.isEnabled != b.isEnabled { t.isEnabled = b.isEnabled }
+            if t.image !== b.image { t.image = b.image }
+            if t.action != b.action { t.action = b.action }
+            if t.target !== b.target { t.target = b.target }
+            if t.keyEquivalent != b.keyEquivalent { t.keyEquivalent = b.keyEquivalent }
+            if t.toolTip != b.toolTip { t.toolTip = b.toolTip }
+            if t.state != b.state { t.state = b.state }
+            t.representedObject = b.representedObject
+            if let ts = t.submenu, let bs = b.submenu {
+                sync(ts, from: bs)
+            }
+        }
+    }
+
+    /// Same number of items, and position by position the same kind (separator / submenu)
+    /// and identity (e.g. which container a row belongs to).
+    private static func layoutMatches(_ a: NSMenu, _ b: NSMenu) -> Bool {
+        guard a.items.count == b.items.count else { return false }
+        return zip(a.items, b.items).allSatisfy { x, y in
+            x.isSeparatorItem == y.isSeparatorItem
+                && (x.submenu != nil) == (y.submenu != nil)
+                && x.identifier == y.identifier
+        }
+    }
+
+    private static func signature(of menu: NSMenu) -> String {
+        menu.items.map { item in
+            var s = "\(item.title)|\(item.isEnabled)|\(item.isSeparatorItem)|\(String(describing: item.representedObject))"
+            if let sub = item.submenu { s += "{\(signature(of: sub))}" }
+            return s
+        }.joined(separator: "\n")
     }
 
     // MARK: - Colima Actions
@@ -380,16 +548,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func startInstance(_ sender: NSMenuItem) {
         guard let profile = sender.representedObject as? String else { return }
         colimaManager.start(profile: profile)
+        // VM boot can take well over 30 s; poll docker fast until it answers
+        dockerManager.expectAvailable(within: 180)
     }
 
     @objc private func stopInstance(_ sender: NSMenuItem) {
         guard let profile = sender.representedObject as? String else { return }
         colimaManager.stop(profile: profile)
+        dockerManager.expectUnavailable(within: 60)
     }
 
     @objc private func refreshStatus() {
         colimaManager.refreshStatus()
         dockerManager.refresh()
+    }
+
+    @objc private func retryDocker() {
+        // Restart the wait clock (which also polls fast again and resumes the animation)
+        dockerWaitStart = nil
+        stateChanged()
     }
 
     @objc private func runDockerDiagnostics() {

@@ -93,8 +93,8 @@ final class ContainerWindowController: NSObject, NSWindowDelegate, NSTableViewDa
     private var containers: [DockerContainer] = []
     private var sortedContainers: [DockerContainer] = []
     private var windowHeightBeforePanel: CGFloat?
-    /// Container IDs that have a pending action (transitioning)
-    private var pendingActions: Set<String> = []
+    /// Container IDs with an action in progress (owned by DockerManager, shared with the menu)
+    private var pendingActions: Set<String> { Set(dockerManager?.pendingActions.keys.map { $0 } ?? []) }
     private var sortDescriptors: [NSSortDescriptor] = [NSSortDescriptor(key: "name", ascending: true, selector: #selector(NSString.localizedCaseInsensitiveCompare(_:)))]
 
     private let rowHeight: CGFloat = 28
@@ -304,19 +304,23 @@ final class ContainerWindowController: NSObject, NSWindowDelegate, NSTableViewDa
 
     private func subscribeToUpdates() {
         dockerManager?.$containers
-            .receive(on: RunLoop.main)
+            .receive(on: DispatchQueue.main)
             .sink { [weak self] containers in
                 guard let self else { return }
-                // Clear pending actions for containers whose status actually changed
-                let previousById = Dictionary(uniqueKeysWithValues: self.containers.map { ($0.id, $0) })
-                for c in containers {
-                    if let prev = previousById[c.id], prev.status != c.status {
-                        self.pendingActions.remove(c.id)
-                    }
-                }
                 self.containers = containers
                 self.resortAndReload()
             }
+            .store(in: &cancellables)
+
+        dockerManager?.$pendingActions
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.tableView?.reloadData() }
+            .store(in: &cancellables)
+
+        // Animation frames: redraw only the name cell of rows in progress
+        ProgressClock.shared.$frame
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.reloadPendingNameCells() }
             .store(in: &cancellables)
     }
 
@@ -334,7 +338,7 @@ final class ContainerWindowController: NSObject, NSWindowDelegate, NSTableViewDa
 
         switch colId.rawValue {
         case "name":
-            let icon = isPending ? "◐" : container.status.icon
+            let icon = isPending ? ProgressClock.shared.symbol : container.status.icon
             return makeCenteredLabel("\(icon) \(container.name)", dimmed: isInactive)
         case "image":
             return makeCenteredLabel(container.image, dimmed: isInactive)
@@ -510,32 +514,24 @@ final class ContainerWindowController: NSObject, NSWindowDelegate, NSTableViewDa
     @objc private func startClicked(_ sender: NSButton) {
         guard sender.tag < sortedContainers.count else { return }
         let id = sortedContainers[sender.tag].id
-        pendingActions.insert(id)
-        tableView.reloadData()
         dockerManager?.startContainer(id)
     }
 
     @objc private func stopClicked(_ sender: NSButton) {
         guard sender.tag < sortedContainers.count else { return }
         let id = sortedContainers[sender.tag].id
-        pendingActions.insert(id)
-        tableView.reloadData()
         dockerManager?.stopContainer(id)
     }
 
     @objc private func pauseClicked(_ sender: NSButton) {
         guard sender.tag < sortedContainers.count else { return }
         let id = sortedContainers[sender.tag].id
-        pendingActions.insert(id)
-        tableView.reloadData()
         dockerManager?.pauseContainer(id)
     }
 
     @objc private func unpauseClicked(_ sender: NSButton) {
         guard sender.tag < sortedContainers.count else { return }
         let id = sortedContainers[sender.tag].id
-        pendingActions.insert(id)
-        tableView.reloadData()
         dockerManager?.unpauseContainer(id)
     }
 
@@ -775,6 +771,16 @@ final class ContainerWindowController: NSObject, NSWindowDelegate, NSTableViewDa
         }
     }
 
+    private func reloadPendingNameCells() {
+        guard let tableView, !pendingActions.isEmpty else { return }
+        let col = tableView.column(withIdentifier: NSUserInterfaceItemIdentifier("name"))
+        guard col >= 0 else { return }
+        let pending = pendingActions
+        let rows = IndexSet(sortedContainers.indices.filter { pending.contains(sortedContainers[$0].id) })
+        guard !rows.isEmpty else { return }
+        tableView.reloadData(forRowIndexes: rows, columnIndexes: IndexSet(integer: col))
+    }
+
     // MARK: - Sorting
 
     private func resortAndReload() {
@@ -814,6 +820,11 @@ final class ContainerWindowController: NSObject, NSWindowDelegate, NSTableViewDa
     }
 
     // MARK: - NSWindowDelegate
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        // Fresh data whenever the window is opened or brought to front
+        dockerManager?.refresh()
+    }
 
     func windowWillClose(_ notification: Notification) {
         closeBottomPanel()

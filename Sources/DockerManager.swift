@@ -147,6 +147,37 @@ struct DockerContainer: Identifiable, Equatable {
     }
 }
 
+/// A container action in flight (start/stop/pause/unpause), until the target state is reached
+struct PendingContainerAction: Equatable {
+    let targets: Set<ContainerStatus>
+    /// e.g. "Starting…"
+    let label: String
+    let deadline: Date
+}
+
+/// A failed container action, shown briefly in the container's submenu
+struct ContainerActionError: Equatable {
+    /// Short text, e.g. "Start failed"
+    let message: String
+    /// Full docker output (shown as tooltip)
+    let detail: String
+    /// Cleared once the container's status changes from this
+    let statusAtFailure: ContainerStatus?
+}
+
+/// How far Colima has come while docker isn't answering yet (default profile)
+enum DockerStartupStage: Equatable {
+    case colima   // `colima daemon` running
+    case vm       // lima hostagent running (VM booting)
+    case engine   // docker.sock exists, engine starting
+}
+
+/// Containers coming back up after docker became available
+struct ContainerStartupProgress: Equatable {
+    let running: Int
+    let total: Int
+}
+
 /// Diagnostic state when docker is unavailable
 enum DockerUnavailableReason: Equatable {
     case none                    // Docker is available
@@ -159,15 +190,38 @@ enum DockerUnavailableReason: Equatable {
 @MainActor
 final class DockerManager: ObservableObject {
     @Published private(set) var containers: [DockerContainer] = []
+    /// Pinned containers, keyed by container name (stable across `docker compose up` recreation).
+    /// Legacy entries may still be container IDs; they're migrated to names on refresh.
     @Published private(set) var pinnedContainerIds: [String] = []
     @Published private(set) var isAvailable = false
     /// Why docker is unavailable (for remote user scenarios)
     @Published private(set) var unavailableReason: DockerUnavailableReason = .none
+    /// False until the first poll has completed (lets the UI show "Checking Docker…")
+    @Published private(set) var hasCompletedFirstPoll = false
+    /// Container actions in progress, keyed by container ID (shared by menu and window)
+    @Published private(set) var pendingActions: [String: PendingContainerAction] = [:]
+    /// Failed container actions, keyed by container ID
+    @Published private(set) var actionErrors: [String: ContainerActionError] = [:]
+    /// Startup stage while docker is unavailable (nil if nothing is starting or docker is up)
+    @Published private(set) var startupStage: DockerStartupStage?
+    /// Progress of auto-restarting containers right after docker came up (nil when done)
+    @Published private(set) var containerStartup: ContainerStartupProgress?
 
-    private var pollTimer: Timer?
-    private var fastPollTimer: Timer?
+    /// Names of containers that were running last time docker was up (persisted), used to
+    /// know which containers to expect back after a Colima restart
+    private var lastRunning: Set<String> = []
+    /// Recent running sets, to undo containers being shut down right before docker goes away
+    private var runningHistory: [(date: Date, names: Set<String>)] = []
+    /// While Colima is being stopped by us, don't let shutting-down containers shrink lastRunning
+    private var freezeLastRunningUntil: Date?
+    private var containerStartupExpected: Set<String> = []
+    private var containerStartupDeadline = Date()
+    private let containerStartupTimeout: TimeInterval = 60
+
+    /// 5 s normally, 1 s while a change is expected
+    private var poller: Poller!
     private let maxPins = 10
-    /// Container IDs that were manually unpinned — don't auto-pin these again
+    /// Container names that were manually unpinned — don't auto-pin these again
     private var manuallyUnpinned: Set<String> = []
 
     /// The configured user for running docker commands (nil = current user)
@@ -286,7 +340,7 @@ final class DockerManager: ObservableObject {
         } else if output.contains("Server:") {
             lines.append("")
             lines.append("Docker is accessible!")
-            startFastPolling()
+            expectAvailable(within: 30)
             return ("Docker Accessible", lines.joined(separator: "\n"))
         } else {
             lines.append("")
@@ -317,43 +371,209 @@ final class DockerManager: ObservableObject {
     init() {
         configuredUser = ColimaConfig.getColimaUser()
         loadDockerConfig()
-        startPolling()
+        poller = Poller(baseInterval: 5.0, fastInterval: 1.0) { [weak self] in
+            await self?.performRefresh()
+        }
+        poller.start()
     }
 
     /// Update the configured user (called when Set User changes)
     func updateConfiguredUser(_ user: String?) {
         configuredUser = user
-        refresh()
+        expectAvailable(within: 30)
     }
 
-    deinit {
-        pollTimer?.invalidate()
-        fastPollTimer?.invalidate()
-    }
-
-    func startPolling() {
-        refresh()
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.refresh()
-            }
-        }
-    }
-
+    /// Request an immediate refresh (coalesced with any poll already running).
     func refresh() {
-        Task {
-            let result = await fetchContainers()
-            containers = result
-            if result.isEmpty {
-                let (responsive, reason) = await checkDockerStatus()
-                isAvailable = responsive
-                unavailableReason = reason
-            } else {
-                isAvailable = true
-                unavailableReason = .none
-            }
-            autoPin()
+        poller.pollNow()
+    }
+
+    /// Poll fast until docker answers (e.g. after Colima start).
+    func expectAvailable(within seconds: TimeInterval) {
+        poller.expect(within: seconds) { [weak self] in self?.isAvailable ?? true }
+    }
+
+    /// Poll fast until docker is gone (e.g. after Colima stop).
+    func expectUnavailable(within seconds: TimeInterval) {
+        freezeLastRunningUntil = Date().addingTimeInterval(seconds)
+        poller.expect(within: seconds) { [weak self] in !(self?.isAvailable ?? false) }
+    }
+
+    private func performRefresh() async {
+        let result = await fetchContainers()
+        let available: Bool
+        let reason: DockerUnavailableReason
+        if result.isEmpty {
+            (available, reason) = await checkDockerStatus()
+        } else {
+            (available, reason) = (true, .none)
         }
+        let wasAvailable = isAvailable
+        let isFirstPoll = !hasCompletedFirstPoll
+        // Only publish actual changes, so subscribers don't redraw for nothing.
+        if containers != result { containers = result }
+        if isAvailable != available { isAvailable = available }
+        if unavailableReason != reason { unavailableReason = reason }
+        if available {
+            if startupStage != nil { startupStage = nil }
+            if !wasAvailable && !isFirstPoll {
+                await beginContainerStartup()
+            }
+            updateContainerStartup()
+            recordRunning()
+            // Only reconcile pins against a list we trust: when docker is down,
+            // an empty list must not wipe out the user's pins.
+            reconcilePins()
+            autoPin()
+        } else {
+            if wasAvailable { settleLastRunning() }
+            if containerStartup != nil { containerStartup = nil; containerStartupExpected = [] }
+            let stage = await probeStartupStage()
+            if startupStage != stage { startupStage = stage }
+        }
+        prunePendingActions()
+        pruneActionErrors()
+        if !hasCompletedFirstPoll { hasCompletedFirstPoll = true }
+    }
+
+    // MARK: - Startup progress
+
+    /// The docker user's home (configured remote user or current user)
+    private var effectiveUser: String { configuredUser ?? currentUser }
+
+    /// Find how far Colima got (default profile) while docker isn't answering.
+    private func probeStartupStage() async -> DockerStartupStage? {
+        let socket = "/Users/\(effectiveUser)/.colima/default/docker.sock"
+        return await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let output = runShellCommand("ps axww -o command=")
+                var daemon = false, hostagent = false
+                for line in output.components(separatedBy: "\n") {
+                    let tokens = line.split(separator: " ")
+                    if line.contains("colima daemon start") { daemon = true }
+                    // lima instance for the default colima profile is named "colima"
+                    if line.contains("hostagent") && tokens.contains("colima") { hostagent = true }
+                }
+                let stage: DockerStartupStage?
+                if hostagent && FileManager.default.fileExists(atPath: socket) {
+                    stage = .engine
+                } else if hostagent {
+                    stage = .vm
+                } else if daemon {
+                    stage = .colima
+                } else {
+                    stage = nil
+                }
+                continuation.resume(returning: stage)
+            }
+        }
+    }
+
+    /// Remember which containers are running (not during startup, not while we stop Colima).
+    private func recordRunning() {
+        let names = Set(containers.filter { $0.status == .running }.map(\.name))
+        let now = Date()
+        runningHistory.append((now, names))
+        runningHistory.removeAll { now.timeIntervalSince($0.date) > 60 }
+
+        if let until = freezeLastRunningUntil {
+            if now < until { return }
+            freezeLastRunningUntil = nil
+        }
+        guard containerStartup == nil, names != lastRunning else { return }
+        lastRunning = names
+        saveDockerConfig()
+    }
+
+    /// Docker just went away. If Colima was stopped outside the app, the last polls may have
+    /// seen containers shutting down — so take everything that ran in the last 30 s.
+    private func settleLastRunning() {
+        let now = Date()
+        let frozen = freezeLastRunningUntil.map { now < $0 } ?? false
+        if !frozen {
+            let recent = runningHistory.filter { now.timeIntervalSince($0.date) <= 30 }
+            let union = recent.reduce(into: Set<String>()) { $0.formUnion($1.names) }
+            if !union.isEmpty && union != lastRunning {
+                lastRunning = union
+                saveDockerConfig()
+            }
+        }
+        freezeLastRunningUntil = nil
+        runningHistory = []
+    }
+
+    /// Docker just came up: expect the containers that were running before and restart automatically.
+    private func beginContainerStartup() async {
+        let candidates = lastRunning.intersection(containers.map(\.name))
+        guard !candidates.isEmpty else { return }
+        let policies = await fetchRestartPolicies(Array(candidates))
+        let expected = candidates.filter { ["always", "unless-stopped"].contains(policies[$0] ?? "") }
+        guard !expected.isEmpty else { return }
+        containerStartupExpected = expected
+        containerStartupDeadline = Date().addingTimeInterval(containerStartupTimeout)
+        poller.expect(within: containerStartupTimeout) { [weak self] in
+            self?.containerStartup == nil
+        }
+    }
+
+    private func updateContainerStartup() {
+        guard !containerStartupExpected.isEmpty else {
+            if containerStartup != nil { containerStartup = nil }
+            return
+        }
+        let running = Set(containers.filter { $0.status == .running }.map(\.name))
+        let count = containerStartupExpected.intersection(running).count
+        let total = containerStartupExpected.count
+        if count >= total || Date() >= containerStartupDeadline {
+            containerStartupExpected = []
+            containerStartup = nil
+        } else {
+            let progress = ContainerStartupProgress(running: count, total: total)
+            if containerStartup != progress { containerStartup = progress }
+        }
+    }
+
+    /// Restart policy name per container name
+    private func fetchRestartPolicies(_ names: [String]) async -> [String: String] {
+        let env = dockerEnv
+        let args = names.map { "'\($0)'" }.joined(separator: " ")
+        return await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let output = runShellCommand(
+                    "\(Self.dockerBinary) inspect --format '{{.Name}}|{{.HostConfig.RestartPolicy.Name}}' \(args)",
+                    extraEnv: env)
+                var result: [String: String] = [:]
+                for line in output.components(separatedBy: "\n") {
+                    let parts = line.split(separator: "|", maxSplits: 1).map(String.init)
+                    guard parts.count == 2 else { continue }
+                    let name = parts[0].hasPrefix("/") ? String(parts[0].dropFirst()) : parts[0]
+                    result[name] = parts[1].trimmingCharacters(in: .whitespaces)
+                }
+                continuation.resume(returning: result)
+            }
+        }
+    }
+
+    /// Drop errors once the container's status changed or it disappeared.
+    private func pruneActionErrors() {
+        guard !actionErrors.isEmpty else { return }
+        let pruned = actionErrors.filter { id, err in
+            guard let c = containers.first(where: { $0.id == id }) else { return false }
+            return c.status == err.statusAtFailure
+        }
+        if pruned != actionErrors { actionErrors = pruned }
+    }
+
+    /// Clear pending actions whose container reached its target state, disappeared, or timed out.
+    private func prunePendingActions() {
+        guard !pendingActions.isEmpty else { return }
+        let now = Date()
+        let pruned = pendingActions.filter { id, action in
+            guard now < action.deadline,
+                  let c = containers.first(where: { $0.id == id }) else { return false }
+            return !action.targets.contains(c.status)
+        }
+        if pruned != pendingActions { pendingActions = pruned }
     }
 
     /// Check docker status and return availability + reason if unavailable
@@ -401,19 +621,19 @@ final class DockerManager: ObservableObject {
     // MARK: - Container Actions
 
     func startContainer(_ id: String) {
-        runDockerAction("start", id: id)
+        runDockerAction("start", id: id, expecting: [.running], label: "Starting…", failure: "Start failed")
     }
 
     func stopContainer(_ id: String) {
-        runDockerAction("stop", id: id)
+        runDockerAction("stop", id: id, expecting: [.exited, .created, .other], label: "Stopping…", failure: "Stop failed")
     }
 
     func pauseContainer(_ id: String) {
-        runDockerAction("pause", id: id)
+        runDockerAction("pause", id: id, expecting: [.paused], label: "Pausing…", failure: "Pause failed")
     }
 
     func unpauseContainer(_ id: String) {
-        runDockerAction("unpause", id: id)
+        runDockerAction("unpause", id: id, expecting: [.running], label: "Resuming…", failure: "Resume failed")
     }
 
     func openShell(_ id: String) {
@@ -466,47 +686,65 @@ final class DockerManager: ObservableObject {
 
     // MARK: - Pinning
 
+    /// Resolve an ID (or name) passed in by the UI to the name-based pin key.
+    private func pinKey(for idOrName: String) -> String {
+        containers.first { $0.id == idOrName || $0.name == idOrName }?.name ?? idOrName
+    }
+
     func pin(_ containerId: String) {
-        guard !pinnedContainerIds.contains(containerId) else { return }
-        if pinnedContainerIds.count >= maxPins {
-            evictPin()
+        let key = pinKey(for: containerId)
+        manuallyUnpinned.remove(key)  // Clear unpinned state when manually pinning
+        if !pinnedContainerIds.contains(key) {
+            if pinnedContainerIds.count >= maxPins {
+                evictPin()
+            }
+            pinnedContainerIds.append(key)
         }
-        pinnedContainerIds.append(containerId)
-        manuallyUnpinned.remove(containerId)  // Clear unpinned state when manually pinning
         saveDockerConfig()
     }
 
     func unpin(_ containerId: String) {
-        pinnedContainerIds.removeAll { $0 == containerId }
-        manuallyUnpinned.insert(containerId)
+        let key = pinKey(for: containerId)
+        pinnedContainerIds.removeAll { $0 == key || $0 == containerId }
+        manuallyUnpinned.insert(key)
         saveDockerConfig()
     }
 
     func isPinned(_ containerId: String) -> Bool {
-        pinnedContainerIds.contains(containerId)
+        let key = pinKey(for: containerId)
+        return pinnedContainerIds.contains(key) || pinnedContainerIds.contains(containerId)
     }
 
     // MARK: - Private
 
-    private func runDockerAction(_ action: String, id: String) {
+    /// Run a container action and poll fast until the container reaches one of the
+    /// expected states (or disappears), for at most 30 s.
+    private func runDockerAction(_ action: String, id: String, expecting targets: Set<ContainerStatus>, label: String, failure: String) {
+        let timeout: TimeInterval = 30
+        pendingActions[id] = PendingContainerAction(targets: targets, label: label, deadline: Date().addingTimeInterval(timeout))
+        actionErrors[id] = nil
         let env = dockerEnv
-        DispatchQueue.global(qos: .userInitiated).async {
-            _ = runShellCommand("\(Self.dockerBinary) \(action) \(id)", extraEnv: env)
-        }
-        startFastPolling()
-    }
-
-    private func startFastPolling() {
-        fastPollTimer?.invalidate()
-        fastPollTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let (output, status) = runShellCommandWithStatus("\(Self.dockerBinary) \(action) \(id)", extraEnv: env)
             Task { @MainActor [weak self] in
-                self?.refresh()
+                guard let self else { return }
+                // A failed command won't reach the target state: end the "in progress" state now
+                // and leave a short note in the container's submenu.
+                if status != 0 {
+                    self.pendingActions[id] = nil
+                    self.actionErrors[id] = ContainerActionError(
+                        message: failure,
+                        detail: output.trimmingCharacters(in: .whitespacesAndNewlines),
+                        statusAtFailure: self.containers.first { $0.id == id }?.status
+                    )
+                }
+                // Refresh as soon as the command returns, without waiting for the next tick
+                self.refresh()
             }
         }
-        // Stop fast polling after 30 seconds
-        DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in
-            self?.fastPollTimer?.invalidate()
-            self?.fastPollTimer = nil
+        // pendingActions is pruned on every poll (target reached / gone / timed out)
+        poller.expect(within: timeout) { [weak self] in
+            self?.pendingActions[id] == nil
         }
     }
 
@@ -569,27 +807,45 @@ final class DockerManager: ObservableObject {
         }
     }
 
+    /// Migrate legacy ID pins to names and drop pins for containers that no longer exist.
+    /// Without this, pins for removed/recreated containers silently fill up the slots.
+    private func reconcilePins() {
+        var seen = Set<String>()
+        let reconciled = pinnedContainerIds.compactMap { pinId -> String? in
+            guard let c = containers.first(where: { $0.name == pinId || $0.id == pinId }) else { return nil }
+            return seen.insert(c.name).inserted ? c.name : nil
+        }
+        if reconciled != pinnedContainerIds {
+            pinnedContainerIds = reconciled
+            saveDockerConfig()
+        }
+    }
+
     private func autoPin() {
         // Clean up manuallyUnpinned for containers that are no longer running
         // (so if they start again later, they get auto-pinned again)
-        let runningIds = Set(containers.filter { $0.status == .running }.map(\.id))
+        let runningNames = Set(containers.filter { $0.status == .running }.map(\.name))
         let before = manuallyUnpinned
-        manuallyUnpinned = manuallyUnpinned.intersection(runningIds)
-        if manuallyUnpinned != before { saveDockerConfig() }
+        manuallyUnpinned = manuallyUnpinned.intersection(runningNames)
+        var changed = manuallyUnpinned != before
 
+        // Auto-pin only fills free slots — it never evicts, so it can't fight
+        // with pins the user set by hand.
         for container in containers where container.status == .running {
-            if !manuallyUnpinned.contains(container.id)
-                && !pinnedContainerIds.contains(container.id)
+            guard pinnedContainerIds.count < maxPins else { break }
+            if !manuallyUnpinned.contains(container.name)
                 && !pinnedContainerIds.contains(container.name) {
-                pin(container.id)
+                pinnedContainerIds.append(container.name)
+                changed = true
             }
         }
+        if changed { saveDockerConfig() }
     }
 
     /// Number of running containers not shown in pinned list
     var unpinnedRunningCount: Int {
         containers.filter { c in
-            c.status == .running && !pinnedContainerIds.contains(c.id) && !pinnedContainerIds.contains(c.name)
+            c.status == .running && !pinnedContainerIds.contains(c.name) && !pinnedContainerIds.contains(c.id)
         }.count
     }
 
@@ -615,6 +871,8 @@ final class DockerManager: ObservableObject {
     private struct DockerConfig: Codable {
         var pinned: [String] = []
         var unpinned: [String] = []
+        /// Optional so older config files without it still decode
+        var lastRunning: [String]?
     }
 
     private func loadDockerConfig() {
@@ -625,6 +883,7 @@ final class DockerManager: ObservableObject {
            let config = try? JSONDecoder().decode(DockerConfig.self, from: data) {
             pinnedContainerIds = config.pinned
             manuallyUnpinned = Set(config.unpinned)
+            lastRunning = Set(config.lastRunning ?? [])
             return
         }
 
@@ -654,7 +913,8 @@ final class DockerManager: ObservableObject {
     private func saveDockerConfig() {
         let config = DockerConfig(
             pinned: pinnedContainerIds,
-            unpinned: Array(manuallyUnpinned)
+            unpinned: Array(manuallyUnpinned),
+            lastRunning: lastRunning.sorted()
         )
         let encoder = JSONEncoder()
         encoder.outputFormatting = .prettyPrinted
