@@ -75,7 +75,7 @@ Settings are stored in `~/.config/cd-player/config.json`:
 ## Credits
 
 - CD Player is based on the very neat [Colimabar](https://github.com/tdi/colimabar) by [tdi](https://github.com/tdi)
-- This application was written with assistance from [Claude Code](https://github.com/anthropics/claude-code), Opus 4.6
+- This application was written with assistance from [Claude Code](https://github.com/anthropics/claude-code) (Opus 4.6, Opus 5.5)
 
 ## License
 
